@@ -968,9 +968,15 @@ export default async function handler(req: Request, context?: { ip?: string }): 
           const message =
             e instanceof GroqError && e.status === 429
               ? rateLimitMessage(e.message)
-              : e instanceof GroqError && e.status >= 500
-                ? 'The AI service is having trouble. Try again shortly.'
-                : 'Something went wrong. Try again.'
+              : e instanceof GroqError && (e.status === 401 || e.status === 403)
+                ? 'The AI key was rejected. Check GROQ_API_KEY is valid and set for this deploy.'
+                : e instanceof GroqError && (e.status === 400 || e.status === 404)
+                  ? `The AI model request was refused (${e.code ?? e.status}). The model may have been retired, so check GROQ_MODEL.`
+                  : e instanceof GroqError && e.status === 413
+                    ? 'That question was too big for the free AI tier. Try a shorter one or start a new chat.'
+                    : e instanceof GroqError && e.status >= 500
+                      ? 'The AI service is having trouble. Try again shortly.'
+                      : 'Could not reach the AI service. Try again.'
           send({ type: 'error', message })
         }
       } finally {
