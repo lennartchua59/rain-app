@@ -910,6 +910,16 @@ export default async function handler(req: Request, context?: { ip?: string }): 
                 continue
               }
             }
+            // A retired or mistyped model (say a stale GROQ_MODEL) should not
+            // take the whole companion down: sideline it and use the next one.
+            if (e instanceof GroqError && (e.code === 'model_not_found' || e.code === 'model_decommissioned')) {
+              coolingUntil.set(model, Date.now() + 60 * 60_000)
+              const next = pickModel()
+              if (next !== model && (coolingUntil.get(next) ?? 0) <= Date.now()) {
+                round--
+                continue
+              }
+            }
             // Open models occasionally write a malformed tool call, which
             // Groq rejects; one retry almost always goes through.
             if (e instanceof GroqError && e.code === 'tool_use_failed' && !retriedToolCall) {
