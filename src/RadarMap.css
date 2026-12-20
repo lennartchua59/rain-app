@@ -1129,3 +1129,24 @@
   font-weight: 700;
   cursor: pointer;
 }
+
+/* Shown on the Global tab over parts of China where RainViewer has no radar. */
+.no-radar-notice {
+  position: absolute;
+  left: 50%;
+  top: 72px;
+  transform: translateX(-50%);
+  z-index: 1000;
+  max-width: min(360px, calc(100% - 32px));
+  padding: 10px 14px;
+  border-radius: 14px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-align: center;
+  color: #1c1c1e;
+  background: rgba(255, 255, 255, 0.88);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 2px 14px rgba(0, 0, 0, 0.16);
+  pointer-events: none;
+}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
-import { MapContainer, useMap } from 'react-leaflet'
+import { MapContainer, useMap, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
 import { maplibreGL } from '@maplibre/maplibre-gl-leaflet'
 import { setWorkerUrl } from 'maplibre-gl'
@@ -87,40 +87,59 @@ function tileYToLat(y: number, z: number) {
   return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)))
 }
 
-// Extra tiles of margin fetched around the SG/JB bounding box, so rain
-// approaching from well outside Singapore is already in the raster.
+// Extra tiles of margin fetched around the centre tile, so rain approaching
+// from well outside the view is already in the raster.
 const RAINVIEWER_TILE_PADDING = 1
-const RV_MIN_TILE_X = lonToTileX(MSS_SOUTH_WEST[1], RAINVIEWER_MAX_NATIVE_ZOOM) - RAINVIEWER_TILE_PADDING
-const RV_MAX_TILE_X = lonToTileX(MSS_NORTH_EAST[1], RAINVIEWER_MAX_NATIVE_ZOOM) + RAINVIEWER_TILE_PADDING
-const RV_MIN_TILE_Y = latToTileY(MSS_NORTH_EAST[0], RAINVIEWER_MAX_NATIVE_ZOOM) - RAINVIEWER_TILE_PADDING
-const RV_MAX_TILE_Y = latToTileY(MSS_SOUTH_WEST[0], RAINVIEWER_MAX_NATIVE_ZOOM) + RAINVIEWER_TILE_PADDING
 
-// Full stitched raster size, known up front from the tile grid.
-const RV_STITCH_W = (RV_MAX_TILE_X - RV_MIN_TILE_X + 1) * RAINVIEWER_TILE_SIZE
-const RV_STITCH_H = (RV_MAX_TILE_Y - RV_MIN_TILE_Y + 1) * RAINVIEWER_TILE_SIZE
-// One z7 tile is ~313km, so the padded stitch is ~940km across. Everything
-// works on this centred square window (~470km) instead, which still covers
-// the viewport with room to pan and spends the pixel budget where it's seen.
-const RV_WINDOW = {
-  size: Math.round(Math.min(RV_STITCH_W, RV_STITCH_H) * 0.5),
-  get x() {
-    return Math.round((RV_STITCH_W - this.size) / 2)
-  },
-  get y() {
-    return Math.round((RV_STITCH_H - this.size) / 2)
-  },
+// RainViewer's global mosaic is read through a small stitched window that
+// follows the map, one z7 tile at a time (~470km square, centred on that tile).
+type RvWindow = {
+  key: string
+  minX: number
+  maxX: number
+  minY: number
+  maxY: number
+  // Crop of the stitched grid that is actually used, in pixels.
+  size: number
+  x: number
+  y: number
+  bounds: L.LatLngBounds
 }
-// Exact geographic bounds of that window, via fractional tile coordinates.
-const RAINVIEWER_WINDOW_BOUNDS = L.latLngBounds(
-  [
-    tileYToLat(RV_MIN_TILE_Y + (RV_WINDOW.y + RV_WINDOW.size) / RAINVIEWER_TILE_SIZE, RAINVIEWER_MAX_NATIVE_ZOOM),
-    tileXToLon(RV_MIN_TILE_X + RV_WINDOW.x / RAINVIEWER_TILE_SIZE, RAINVIEWER_MAX_NATIVE_ZOOM),
-  ],
-  [
-    tileYToLat(RV_MIN_TILE_Y + RV_WINDOW.y / RAINVIEWER_TILE_SIZE, RAINVIEWER_MAX_NATIVE_ZOOM),
-    tileXToLon(RV_MIN_TILE_X + (RV_WINDOW.x + RV_WINDOW.size) / RAINVIEWER_TILE_SIZE, RAINVIEWER_MAX_NATIVE_ZOOM),
-  ],
-)
+
+function makeRvWindow(tx: number, ty: number): RvWindow {
+  const z = RAINVIEWER_MAX_NATIVE_ZOOM
+  const minX = tx - RAINVIEWER_TILE_PADDING
+  const maxX = tx + RAINVIEWER_TILE_PADDING
+  const minY = ty - RAINVIEWER_TILE_PADDING
+  const maxY = ty + RAINVIEWER_TILE_PADDING
+  const stitchW = (maxX - minX + 1) * RAINVIEWER_TILE_SIZE
+  const stitchH = (maxY - minY + 1) * RAINVIEWER_TILE_SIZE
+  // One z7 tile is ~313km at the equator, so the padded stitch is ~940km
+  // across. Everything works on this centred square window (~470km) instead,
+  // which still covers the viewport with room to pan and spends the pixel
+  // budget where it's seen.
+  const size = Math.round(Math.min(stitchW, stitchH) * 0.5)
+  const x = Math.round((stitchW - size) / 2)
+  const y = Math.round((stitchH - size) / 2)
+  const bounds = L.latLngBounds(
+    [
+      tileYToLat(minY + (y + size) / RAINVIEWER_TILE_SIZE, z),
+      tileXToLon(minX + x / RAINVIEWER_TILE_SIZE, z),
+    ],
+    [
+      tileYToLat(minY + y / RAINVIEWER_TILE_SIZE, z),
+      tileXToLon(minX + (x + size) / RAINVIEWER_TILE_SIZE, z),
+    ],
+  )
+  return { key: `${tx}/${ty}`, minX, maxX, minY, maxY, size, x, y, bounds }
+}
+
+// RainViewer has no radar over the interior of China (checked tile by tile:
+// zero or near-zero pixels on every recent scan from Xinjiang to Yunnan and
+// Sichuan), so an empty Global map there means "no data", not "no rain".
+function isOverChinaNoRadar(lat: number, lon: number) {
+  return lat >= 21 && lat <= 50 && lon >= 73.5 && lon <= 112
+}
 
 // Legend ramps, taken from the exact palettes each source serves.
 const MSS_LEGEND = legendStops(MSS_PALETTE, 10)
@@ -329,24 +348,24 @@ function loadMssFrame(key: string) {
   return loadImage(`${MSS_PROXY_BASE}${mssImagePath(Number(key))}`)
 }
 
-// Fetches the small tile grid covering SG/JB for one RainViewer frame and
-// draws it into one raster, cropped to RV_WINDOW. RainViewer's tiles send
+// Fetches the small tile grid around one window for one RainViewer frame and
+// draws it into one raster, cropped to that window. RainViewer's tiles send
 // CORS headers, so the result can be read back pixel by pixel.
-async function stitchRainviewerFrame(host: string, path: string): Promise<HTMLCanvasElement | null> {
-  const cols = RV_MAX_TILE_X - RV_MIN_TILE_X + 1
-  const rows = RV_MAX_TILE_Y - RV_MIN_TILE_Y + 1
+async function stitchRainviewerFrame(host: string, path: string, win: RvWindow): Promise<HTMLCanvasElement | null> {
+  const cols = win.maxX - win.minX + 1
+  const rows = win.maxY - win.minY + 1
   const stitch = document.createElement('canvas')
   stitch.width = cols * RAINVIEWER_TILE_SIZE
   stitch.height = rows * RAINVIEWER_TILE_SIZE
   const ctx = stitch.getContext('2d')!
   const loads: Promise<boolean>[] = []
-  for (let ty = RV_MIN_TILE_Y; ty <= RV_MAX_TILE_Y; ty++) {
-    for (let tx = RV_MIN_TILE_X; tx <= RV_MAX_TILE_X; tx++) {
+  for (let ty = win.minY; ty <= win.maxY; ty++) {
+    for (let tx = win.minX; tx <= win.maxX; tx++) {
       const url = `${host}${path}/${RAINVIEWER_TILE_SIZE}/${RAINVIEWER_MAX_NATIVE_ZOOM}/${tx}/${ty}/${RAINVIEWER_TILE_STYLE}.png`
       loads.push(
         loadImage(url, true).then((img) => {
           if (!img) return false
-          ctx.drawImage(img, (tx - RV_MIN_TILE_X) * RAINVIEWER_TILE_SIZE, (ty - RV_MIN_TILE_Y) * RAINVIEWER_TILE_SIZE)
+          ctx.drawImage(img, (tx - win.minX) * RAINVIEWER_TILE_SIZE, (ty - win.minY) * RAINVIEWER_TILE_SIZE)
           return true
         }),
       )
@@ -355,11 +374,9 @@ async function stitchRainviewerFrame(host: string, path: string): Promise<HTMLCa
   const results = await Promise.all(loads)
   if (!results.some(Boolean)) return null
   const windowed = document.createElement('canvas')
-  windowed.width = RV_WINDOW.size
-  windowed.height = RV_WINDOW.size
-  windowed
-    .getContext('2d')!
-    .drawImage(stitch, RV_WINDOW.x, RV_WINDOW.y, RV_WINDOW.size, RV_WINDOW.size, 0, 0, RV_WINDOW.size, RV_WINDOW.size)
+  windowed.width = win.size
+  windowed.height = win.size
+  windowed.getContext('2d')!.drawImage(stitch, win.x, win.y, win.size, win.size, 0, 0, win.size, win.size)
   return windowed
 }
 
@@ -1242,6 +1259,18 @@ function VectorBasemap() {
   return null
 }
 
+// Reports where the map is looking once a pan or zoom settles, so the Global
+// radar window can follow it.
+function MapCenterWatcher({ onCenter }: { onCenter: (c: { lat: number; lon: number }) => void }) {
+  const map = useMapEvents({
+    moveend: () => {
+      const c = map.getCenter()
+      onCenter({ lat: c.lat, lon: c.lng })
+    },
+  })
+  return null
+}
+
 function MapResizeHandler() {
   const map = useMap()
   useEffect(() => {
@@ -1317,6 +1346,16 @@ export default function RadarMap() {
   const [accuracyOpen, setAccuracyOpen] = useState(false)
   const [mssFlow, setMssFlow] = useState<FlowStatus | null>(null)
   const [rvFlow, setRvFlow] = useState<FlowStatus | null>(null)
+  // Where the map is looking. The Global radar window follows this, one z7
+  // tile at a time, so it works anywhere RainViewer has data and not only
+  // around Singapore.
+  const [mapCenter, setMapCenter] = useState<{ lat: number; lon: number }>({ lat: SINGAPORE[0], lon: SINGAPORE[1] })
+  // Keyed on the tile, not the raw centre, so panning inside one tile keeps
+  // the same window (and the same decoded frames) instead of rebuilding it.
+  const rvTileX = lonToTileX(mapCenter.lon, RAINVIEWER_MAX_NATIVE_ZOOM)
+  const rvTileY = latToTileY(mapCenter.lat, RAINVIEWER_MAX_NATIVE_ZOOM)
+  const rvWindow = useMemo(() => makeRvWindow(rvTileX, rvTileY), [rvTileX, rvTileY])
+  const noRadarHere = radarSource === 'rainviewer' && isOverChinaNoRadar(mapCenter.lat, mapCenter.lon)
   // Bumping this re-runs every live-data effect below immediately, for the
   // manual refresh button — on top of their normal polling intervals.
   const [refreshKey, setRefreshKey] = useState(0)
@@ -1436,8 +1475,8 @@ export default function RadarMap() {
 
   const rvHost = rainviewer?.host ?? null
   const loadRainviewerFrame = useCallback(
-    (path: string) => (rvHost ? stitchRainviewerFrame(rvHost, path) : Promise.resolve(null)),
-    [rvHost],
+    (path: string) => (rvHost ? stitchRainviewerFrame(rvHost, path, rvWindow) : Promise.resolve(null)),
+    [rvHost, rvWindow],
   )
 
   const isFuture = offsetMinutes > 0
@@ -1592,7 +1631,7 @@ export default function RadarMap() {
             enabled={radarSource === 'rainviewer'}
             frames={rvKeyframes}
             loadFrame={loadRainviewerFrame}
-            bounds={RAINVIEWER_WINDOW_BOUNDS}
+            bounds={rvWindow.bounds}
             palette={RAINVIEWER_PALETTE}
             config={RAINVIEWER_FLOW_CONFIG}
             targetTime={displayEpoch}
@@ -1625,6 +1664,7 @@ export default function RadarMap() {
           <WindArrowLayer stations={windField?.stations ?? []} visible={windVisible} />
           <AirQualityLayer metric={airMetric} refreshKey={refreshKey} onStatus={setAirStatus} />
           <MapResizeHandler />
+          <MapCenterWatcher onCenter={setMapCenter} />
           <div className="map-tool-stack">
             <MyLocationControl />
             <button
@@ -1699,6 +1739,13 @@ export default function RadarMap() {
                 )}
               </>
             )}
+          </div>
+        )}
+
+        {noRadarHere && (
+          <div className="no-radar-notice" role="status">
+            No open radar over this part of China, so a blank map here doesn’t mean dry. Try China Weather (中国天气) or
+            Moji for live radar.
           </div>
         )}
 
